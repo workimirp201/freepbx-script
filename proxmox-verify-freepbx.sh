@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import sys
 
-HASHES={'freepbx-care.sh': '88962969b47757b0a32159249b468623c7ee7edba07a0d3eb4b6f5d10838894f', 'freepbx-voicemail.py': 'f0316a610b52c845178dbeec0524b4fc22997dd81132666d6788e89b2663890b', 'freepbx-voicemail-ami.py': '8acacb15c8eac45869d251325203d1cc190d82e5faaa09d0e7ff3125fea10edf'}
+HASHES={'freepbx-care.sh': 'fe545ee28e881b20962710a8b1d452ac420aee5623c54feccdff676aaac698c8', 'freepbx-voicemail.py': 'a7a809d08608929ab421df8793979989d6be96bdb75d0638e48a114c05e5db4d', 'freepbx-voicemail-ami.py': '8acacb15c8eac45869d251325203d1cc190d82e5faaa09d0e7ff3125fea10edf'}
 NODE_HASH='d6b6ada2837da81899725744f2ca8d004840e90c0664c9c18be3f06779b50057'
 AUDIT=r'''
 import hashlib,json,pathlib,re,subprocess,time

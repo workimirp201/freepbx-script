@@ -23,7 +23,14 @@ TARGETS.update({name:Path('/etc/systemd/system')/name for name in UNITS})
 
 def ctl(*args):
     p=subprocess.run(['systemctl',*args],capture_output=True,text=True,timeout=20)
-    if p.returncode:raise RuntimeError('systemctl operation failed; inspect journal')
+    if p.returncode:
+        # A first installation (or rollback to no reporting) has no units yet.
+        # Ignore only confirmed absence for idempotent stop/disable operations.
+        if len(args)==2 and args[0] in ('stop','disable') and args[1] in UNITS:
+            state=subprocess.run(['systemctl','show',args[1],'-p','LoadState','--value'],
+                                 capture_output=True,text=True,timeout=20)
+            if state.stdout.strip()=='not-found':return ''
+        raise RuntimeError('systemctl operation failed; inspect journal')
     return p.stdout.strip()
 
 

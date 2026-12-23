@@ -1,0 +1,10 @@
+[Unit]
+Description=FreePBX Care R10 independent consolidated incident reporting
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /root/proxmox-care-report.py run
+TimeoutStartSec=45
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+

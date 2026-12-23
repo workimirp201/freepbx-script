@@ -2,7 +2,7 @@
 set -euo pipefail
 command -v python3 >/dev/null || { echo 'Install python3 first: apt-get install python3'; exit 1; }
 exec python3 -c "$(cat <<'PYTHON'
-"""Single-file FreePBX 17 administrator and bounded watchdog. Run with bash."""
+"""FreePBX 17 administrator and bounded watchdog with local R10 incidents. Run with bash."""
 import argparse
 import copy
 from contextlib import contextmanager
@@ -34,8 +34,11 @@ ETC = Path('/etc/freepbx-care')
 STATE = Path('/var/lib/freepbx-care')
 LOG = Path('/var/log/freepbx-care')
 SELF = Path('/root/freepbx-care.sh')
-VERSION = '2026.11.17-local-care-r9'
-VOICEMAIL_SHA256 = 'a7a809d08608929ab421df8793979989d6be96bdb75d0638e48a114c05e5db4d'
+VERSION = '2026.12.17-local-care-r10'
+sys.path.insert(0, str(Path(sys.argv[0]).resolve().parent))
+sys.path.insert(0, '/usr/local/lib/freepbx-care')
+import care_incidents as incidents
+VOICEMAIL_SHA256 = '8461548d28b88f0b0fd64645c71fcdd5b638abe8c2ae00b0ce1acf0e209f2ed9'
 VOICEMAIL_AMI_SHA256 = '8acacb15c8eac45869d251325203d1cc190d82e5faaa09d0e7ff3125fea10edf'
 # Deprecated CLI globals retained for compatibility with already deployed helpers.
 EXPERIMENTAL_DEBIAN13 = False
@@ -436,6 +439,11 @@ def reset_trunk_debounce(c):
 
 def trunks_tick(c, pbx_healthy):
     settings = c['trunk_monitor']
+    try:
+        names=[label for t in settings['trunks'] for label in ('Trunk '+t['name'],'Trunk '+t['name']+' collection')]
+        excluded=[label for name in excluded_names('trunks') for label in ('Trunk '+name,'Trunk '+name+' collection')]
+        incidents.reconcile_category(STATE,'trunk',names,excluded,settings['enabled'])
+    except (OSError,RuntimeError,ValueError):log('Trunk incident coverage reconciliation unavailable')
     if not settings['enabled']:
         return
     if not pbx_healthy:
@@ -479,8 +487,11 @@ def trunks_tick(c, pbx_healthy):
                 entry[successes] = int(not bad)
             desired = 'outage' if bad else 'healthy'
             threshold = settings['failures'] if bad else settings['recovery_checks']
-            if (entry[counter] if bad else entry[successes]) >= threshold and remaining:
+            if (entry[counter] if bad else entry[successes]) >= threshold:
                 label = 'Trunk ' + name + (' collection' if key == 'collection' else '')
+                if not remaining:
+                    observe_transition(c, entry, label, desired)
+                    continue
                 previous = entry.get('notified', {}).get(label)
                 transition(c, entry, label, desired, json.dumps(result) +
                            '\nAlert only: no restart, reload or registration command was requested.')
@@ -554,7 +565,7 @@ def notify(c, subject, body):
     msg['To'] = c['email']
     msg['From'] = c['sender'] or ('root@' + socket.getfqdn())
     subject = re.sub(r': \d+(?:\.\d+)? (failed|verified)$', r': \1', subject)
-    msg['Subject'] = f'[Care][{socket.gethostname()}] {redact(subject)}'
+    msg['Subject'] = redact(subject) if subject.startswith('[Care R10]') else f'[Care][{socket.gethostname()}] {redact(subject)}'
     msg['Date'] = email.utils.formatdate(localtime=True)
     msg['Message-ID'] = email.utils.make_msgid(domain=str(msg['From']).rsplit('@',1)[-1])
     if c.get('reply_to'): msg['Reply-To']=c['reply_to']
@@ -570,7 +581,39 @@ def notify(c, subject, body):
         return False
 
 
-def transition(c, state, key, status, body):
+def observe_transition(c, state, key, status, issue=None):
+    # This hook precedes every notification decision. Never export raw body.
+    observation = 'verified_healthy' if status == 'healthy' or status.endswith(' verified') else 'failed'
+    state.setdefault('observations', {})[key] = dict(status=observation, observed_at=time.time())
+    record = None
+    try:
+        kind = issue or incidents.category(key)
+        evidence=None
+        if key in ('Asterisk recovery','MariaDB start','Core FastAGI recovery'):
+            kind='recovery_activity'
+            evidence=float(status.split()[0])
+        record = incidents.producer_observe(STATE, key, observation, issue=kind,
+            severity='critical' if kind in ('pbx','database','recovery_lock') else 'warning',
+            confirmed=observation=='failed' or kind in ('extension','trunk','recovery_activity'),
+            settings=c.get('incident_policy'),evidence=evidence)
+        state['observations'][key]['incident_id']=record['id']
+    except (OSError, RuntimeError, ValueError):
+        log('Incident persistence unavailable; legacy operational notification remains enabled')
+    return record
+
+
+def transition(c, state, key, status, body, issue=None):
+    record = observe_transition(c, state, key, status, issue)
+    if record and incidents.lease_valid(STATE):
+        return
+    if record and readjson(ETC/'operational-reporting.json', {}).get('mode') == 'consolidated':
+        try:
+            incidents.fallback(STATE, record, lambda r,k: notify(c,
+                '[Care R10]['+incidents.label(socket.gethostname())+'][FALLBACK] '+k+' '+r['category'],
+                incidents.ACTIONS[r['category']]),settings=c.get('incident_policy'))
+        except (OSError, RuntimeError, ValueError):
+            log('Critical fallback unavailable; inspect incident state and local mail queue')
+        return
     previous = state.setdefault('notified', {}).get(key)
     # Initial healthy checks do not generate recovery messages.
     if previous is None and status == 'healthy':
@@ -582,9 +625,13 @@ def transition(c, state, key, status, body):
         if retry.get('status') == status and retry.get('after', 0) > time.time():
             return
         if notify(c, f'{key}: {status}', body):
+            try:incidents.delivery_receipt(STATE,record,'queued')
+            except (OSError,RuntimeError,ValueError):log('Operational mail receipt commit failed; submission is ambiguous')
             state['notified'][key] = status
             retries.pop(key, None)
         else:
+            try:incidents.delivery_receipt(STATE,record,'submission_failed')
+            except (OSError,RuntimeError,ValueError):pass
             failures = min(retry.get('failures', 0) + 1, 6) if retry.get('status') == status else 1
             retries[key] = dict(status=status, failures=failures,
                                 after=time.time() + min(900, 30 * 2 ** failures))
@@ -676,6 +723,11 @@ def reset_extension_debounce(c):
 
 def extensions_tick(c, pbx_healthy):
     """Alert only. This code never invokes recovery or changes PBX health counters."""
+    try:
+        settings=c['extension_monitor']
+        incidents.reconcile_category(STATE,'extension',[g['name'] for g in settings['groups']]+['Extension collection'],
+                                     excluded_names('extensions'),settings['enabled'])
+    except (OSError,RuntimeError,ValueError):log('Extension incident coverage reconciliation unavailable')
     if not c['extension_monitor']['enabled']:
         return
     if not pbx_healthy:
@@ -707,10 +759,11 @@ def extensions_tick(c, pbx_healthy):
         previous = target.get('notified', {}).get(key)
         if previous != status and not (previous is None and status == 'healthy'):
             if remaining == 0:
+                observe_transition(c, target, key, status,issue='extension')
                 log(f'Extension notification deferred to a later check: {key}')
                 return
             remaining -= 1
-        transition(c, target, key, status, body)
+        transition(c, target, key, status, body,issue='extension')
     if all(g['name'] in excluded for g in c['extension_monitor']['groups']):
         st.update(collection_failures=0, collection_successes=0)
         save(path, st)
@@ -1457,10 +1510,28 @@ def set_monitoring(enabled):
 
 
 def record_check(st,status,reason='',health_result=None):
-    result=dict(status=status,reason=reason,observed_at=time.time())
-    if health_result is not None: result.update(checked_at=time.time(),health=health_result)
+    now=time.time()
+    previous=st.get('last_check_result',{})
+    successful=previous.get('last_successful_health_verification')
+    if successful is None and previous.get('status')=='healthy':successful=previous.get('checked_at')
+    result=dict(status=status,reason=reason,observed_at=now,last_attempt_at=now,
+                checked_at=previous.get('checked_at') or 0,last_successful_health_verification=successful)
+    if health_result is not None:
+        result.update(checked_at=now,health=health_result)
+        if status=='healthy':result['last_successful_health_verification']=now
     st['last_check_result']=result
     save(STATE/'state.json',st)
+    try:
+        observation=('verified_healthy' if status=='healthy' else 'failed' if status=='unhealthy'
+                     else 'deferred' if status in ('deferred','disabled') else 'unknown')
+        incidents.producer_observe(STATE,'monitoring coverage',observation,issue='coverage')
+        for prefix,label in [('', 'Asterisk'),('database_','MariaDB'),('core_fastagi_','Core FastAGI')]:
+            blocked=bool(st.get(prefix+'recovery_blocked') or st.get(prefix+'recovery_inflight'))
+            incidents.producer_observe(STATE,label+' recovery lock',
+                'failed' if blocked else 'verified_healthy' if status=='healthy' else 'unknown',
+                issue='recovery_lock',severity='critical',confirmed=blocked)
+    except (OSError, RuntimeError, ValueError):
+        log('Incident coverage recording unavailable; monitoring result retained')
 
 
 def repair_ami(c,st,h):
@@ -1487,6 +1558,8 @@ def tick(c):
     statepath = STATE / 'state.json'
     st = readjson(statepath, {})
     now = time.time()
+    try:incidents.migrate_r9(STATE,st,c)
+    except (OSError,RuntimeError,ValueError):log('Legacy incident import unavailable; original monitoring state retained')
     if not monitoring_enabled():
         record_check(st,'disabled','Persistent monitoring flag is off')
         return
@@ -2124,7 +2197,7 @@ def main():
     parser.add_argument('command', nargs='?', default='menu', choices=[
         'menu', 'configure', 'install', 'preflight', 'smtp', 'status', 'diagnose', 'check', 'test-mail',
         'pause', 'resume', 'backup-pause', 'backup-resume', 'disable', 'extensions', 'extensions-status', 'services',
-        'modules', 'module-audit', 'crash-audit', 'trunks', 'trunks-status', 'exclusions', 'recovery-unlock', 'voicemail'])
+        'modules', 'module-audit', 'crash-audit', 'trunks', 'trunks-status', 'exclusions', 'recovery-unlock', 'voicemail', 'incident-export'])
     parser.add_argument('--minutes', type=int, default=60)
     parser.add_argument('--smtp-config', help='root-owned mode-600 SMTP profile JSON')
     parser.add_argument('--experimental-debian13', action='store_true',
@@ -2143,6 +2216,8 @@ def main():
     if os.geteuid() != 0:
         parser.error('Run as root: sudo bash freepbx-care.sh')
     os.umask(0o077)
+    if args.command=='incident-export':
+        print(json.dumps(incidents.export(STATE)));return
     readonly={'status','extensions-status','trunks-status','module-audit','preflight'}
     if args.command in readonly:
         if args.command=='status':status()

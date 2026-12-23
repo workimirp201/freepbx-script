@@ -4,8 +4,9 @@ exec python3 -c "$(cat <<'PYTHON'
 import sys
 if sys.argv[0]=='-c':sys.argv=sys.argv[1:]
 #!/usr/bin/env python3
-"""v9 node-local scheduler. No cross-node SSH or hard-coded CT exclusions."""
+"""R10 node-local scheduler. No cross-node SSH or hard-coded CT exclusions."""
 import argparse
+import copy
 import email.message
 import email.utils
 import fcntl
@@ -23,7 +24,10 @@ import time
 import uuid
 
 ROOT=Path('/var/lib/proxmox-care')
-VERSION='2026.11.17-local-care-r9'
+VERSION='2026.12.17-local-care-r10'
+sys.path.insert(0, str(Path(sys.argv[0]).resolve().parent))
+sys.path.insert(0, '/usr/local/lib/freepbx-care')
+import care_incidents as incidents
 DEFAULTS=dict(check_timeout=960,min_memory_percent=15,max_load_per_cpu=1.5,max_pressure_percent=25,
               reminder_seconds=3600,max_health_age=7200)
 
@@ -50,13 +54,8 @@ def run(argv,timeout=20,data=None):
         return text.strip()
 
 def save(name,value):
-    fd,temp=tempfile.mkstemp(prefix='.node-',dir=ROOT)
-    try:
-        with os.fdopen(fd,'w') as f:
-            os.fchmod(f.fileno(),0o600);json.dump(value,f,indent=2);f.flush();os.fsync(f.fileno())
-        os.replace(temp,ROOT/name)
-    finally:
-        if os.path.exists(temp):os.unlink(temp)
+    incidents.atomic(ROOT/name,value)
+
 
 def load(name,default):
     path=ROOT/name
@@ -87,21 +86,33 @@ def send(c,subject,body):
     msg.set_content(body)
     run(['/usr/sbin/sendmail','-oi','-f',c['sender'],'--',c['email']],timeout=15,data=msg.as_bytes())
 
-def incident(c,state,key,reason=None):
-    events=state.setdefault('incidents',{});old=events.get(key,{})
-    if reason is None:
-        if old.get('status')!='open':return
-        status='resolved';reason='Condition resolved; subsequent monitoring continues.'
-    else:status='open'
-    fresh=old.get('status')!=status or old.get('reason')!=reason
-    if not fresh and time.time()-old.get('sent',0)<c['reminder_seconds']:return
-    iid=uuid.uuid4().hex if fresh and status=='open' else old.get('id',uuid.uuid4().hex)
-    subject=f'[Care][{"ACTION REQUIRED" if status=="open" else "RESOLVED"}][{socket.gethostname()}] {key}'
-    print(subject+': '+reason,flush=True)
+def incident(c,state,key,reason=None,observation=None):
+    kind=incidents.category(key)
+    observed=observation or ('verified_healthy' if reason is None else 'failed')
+    graph=state.setdefault('_incident_graph',incidents.empty())
+    options=dict(issue=kind,severity='warning' if kind in ('pressure','coverage') else 'critical',
+                 confirmed=observed=='failed' and kind not in ('pressure','coverage'),
+                 settings=c.get('incident_policy'))
     try:
-        send(c,subject,reason+'\nIncident: '+iid+'\nObserved: '+email.utils.formatdate(localtime=True)+'\nReview node/CT journals. No CT reboot or forced PBX kill was requested.')
-        events[key]=dict(id=iid,status=status,reason=reason,sent=time.time())
-    except (OSError,RuntimeError):print('Node email not accepted; journal is the fallback.',flush=True)
+        with incidents.Store(ROOT/'incidents').transaction() as data:
+            record=incidents.observe(data,key,observed,**options)
+            legacy=state.get('incidents',{}).get(key,{})
+            if observed in ('unknown','stale','deferred') and legacy.get('status') in ('open','recovery_pending') and not record['confirmed_at']:
+                record.update(status='open',confirmed_at=legacy.get('confirmed_at') or time.time())
+    except (OSError,RuntimeError,ValueError):
+        record=incidents.observe(graph,key,observed,**options)
+        print('Incident persistence unavailable; inspect node state directory',flush=True)
+    state.setdefault('incidents',{})[key]=dict(record)
+    # All normal sends belong to the independent reporter. Critical fallback
+    # is bounded and deduplicated if a verified reporter lease is unavailable.
+    if record['severity']=='critical' and not incidents.lease_valid(ROOT):
+        try:
+            incidents.fallback(ROOT,record,lambda r,k: send(c,
+                '[Care R10]['+incidents.label(socket.gethostname())+'][FALLBACK] '+k+' '+r['category'],
+                incidents.ACTIONS[r['category']]),settings=c.get('incident_policy'))
+        except (OSError,RuntimeError,ValueError):
+            print('Node fallback unavailable; inspect local incident state and mail queue',flush=True)
+
 
 def inventory():
     result={}
@@ -250,13 +261,17 @@ def once(c,state):
         incident(c,state,'CT '+ctid+' installation')
         report=result.get('check',{});issues=[]
         if result.get('execution_error'):issues.append('Care service failed; saved health may predate this attempt')
-        if report.get('status') in ['unhealthy','failed']:issues.append('PBX '+report.get('status','unknown'))
+        # Component incidents come from producer observations, never this aggregate check status.
+        if report.get('status')=='failed':incident(c,state,'CT '+ctid+' execution','Monitoring attempt failed; component health unknown')
         if report.get('status') in ['deferred','disabled']:print('CT '+ctid+': '+report['status']+'; '+report.get('reason',''))
-        if time.time()-report.get('checked_at',0)>c['max_health_age']:issues.append('Fresh health evidence overdue; '+report.get('reason','no structured check yet'))
-        issues += [x+' recovery requires review' for x in result.get('locks',[])]
-        if result.get('voicemail_failures'):issues.append('Voicemail jobs require review: '+str(result['voicemail_failures']))
+        if time.time()-(report.get('checked_at') or 0)>c['max_health_age']:
+            incident(c,state,'CT '+ctid+' coverage','Fresh health evidence overdue')
+        # Recovery locks are exported independently by the container producer.
+        # Voicemail operations use their independent producer and fallback.
         if issues:incident(c,state,'CT '+ctid+' health','; '.join(issues))
-        else:incident(c,state,'CT '+ctid+' health')
+        elif report.get('status')=='healthy' and time.time()-report.get('checked_at',0)<=c['max_health_age']:
+            incident(c,state,'CT '+ctid+' health')
+        else:incident(c,state,'CT '+ctid+' health',observation='deferred' if report.get('status')=='deferred' else 'unknown')
         print('CT '+ctid+': '+report.get('status','unknown/stale')+'; see structured result',flush=True)
     except (OSError,RuntimeError,ValueError):
         state.setdefault('quarantine',{})[ctid]={'time':time.time(),'reason':'Dispatch/check failed or completion unknown'}
@@ -289,7 +304,7 @@ def install(c):
         os.chmod(target,0o700)
         save('config.json',c)
         save('alert-fallback.json',{key:c[key] for key in ['email','sender','reminder_seconds']})
-        (unitroot/'proxmox-care.service').write_text('[Unit]\nDescription=FreePBX Care v9 node queue\n[Service]\nType=oneshot\nExecStart=/bin/bash /root/proxmox-care-scheduler.sh run\nTimeoutStartSec=1200\nNice=10\nIOSchedulingClass=idle\nUMask=0077\n')
+        (unitroot/'proxmox-care.service').write_text('[Unit]\nDescription=FreePBX Care R10 node queue\n[Service]\nType=oneshot\nExecStart=/bin/bash /root/proxmox-care-scheduler.sh run\nTimeoutStartSec=1200\nNice=10\nIOSchedulingClass=idle\nUMask=0077\n')
         (unitroot/'proxmox-care.timer').write_text('[Unit]\nDescription=Dispatch next local Care check\n[Timer]\nOnBootSec=5min\nOnUnitInactiveSec=10s\nAccuracySec=2s\nRandomizedDelaySec=3s\nUnit=proxmox-care.service\n[Install]\nWantedBy=timers.target\n')
         run(['systemctl','daemon-reload']);run(['systemctl','enable','--now','proxmox-care.timer'])
         for unit in ['proxmox-care.service','proxmox-care.timer']:os.chmod(unitroot/unit,0o644)
@@ -328,9 +343,12 @@ def main():
             print('PREVIEW CT '+ctid+': '+json.dumps(ct(ctid,'inspect')))
         return
     ROOT.mkdir(mode=0o700,parents=True,exist_ok=True);os.chmod(ROOT,0o700)
-    with (ROOT/'lock').open('w') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    with incidents.lock(ROOT/'lock',blocking=False):
         state=load('state.json',dict(managed={},quarantine={},excluded=[],incidents={},cursor=''))
+        if a.command=='run' and not state.get('r10_state_imported'):
+            if (ROOT/'state.json').is_file() and not (ROOT/'r9-state-before-r10.json').exists():
+                save('r9-state-before-r10.json',copy.deepcopy(state))
+            state['r10_state_imported']=True
         c=None
         try:
             if a.command=='install':
@@ -379,13 +397,6 @@ def main():
 if __name__=='__main__':
     try:main()
     except (OSError,RuntimeError,ValueError,BlockingIOError):
-        try:
-            fallback=load('alert-fallback.json',{})
-            if address(fallback.get('email')) and address(fallback.get('sender')):
-                try:state=load('state.json',{})
-                except (ValueError,OSError):state={}
-                incident(fallback,state,'Scheduler failure','Host control/config/inventory operation failed; inspect node journal')
-        except Exception:pass
         print('Node operation failed; inspect journal/state. No forced container stop requested.',file=sys.stderr);sys.exit(1)
 
 PYTHON

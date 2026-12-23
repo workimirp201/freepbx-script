@@ -36,7 +36,8 @@ STATE = Path('/var/lib/freepbx-care/voicemail')
 SPOOL = Path('/var/spool/asterisk/voicemail')
 AST = Path('/etc/asterisk')
 SELF = Path('/usr/local/lib/freepbx-care/voicemail.py')
-VERSION = '2026.11.17-local-care-r9'
+VERSION = '2026.12.17-local-care-r10'
+import care_incidents as incidents
 MAX_AUDIO = 24 * 1024 * 1024
 NO_MESSAGE = 'The caller did not leave a proper voicemail message.'
 PHONE = re.compile(r'\+[1-9][0-9]{7,14}\Z')
@@ -56,7 +57,7 @@ def atomic(path, value):
     fd, temp = tempfile.mkstemp(prefix='.vm-', dir=path.parent)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            os.fchmod(f.fileno(), 0o600)
+            if hasattr(os, 'fchmod'): os.fchmod(f.fileno(), 0o600)
             json.dump(value, f, ensure_ascii=False, indent=2)
             f.write('\n'); f.flush(); os.fsync(f.fileno())
         os.replace(temp, path)
@@ -341,11 +342,18 @@ def delivery(jpath, job, key, send):
     atomic(jpath, job)
 
 
-def sms_text(body):
-    suffix='\n[SMS shortened; listen to voicemail for full details.]'
-    if len(body.encode('utf-16-le'))//2 <= 600: return body
-    clipped=body.encode('utf-16-le')[:(600-len(suffix))*2].decode('utf-16-le',errors='ignore')
-    return clipped+suffix
+def sms_parts(body):
+    # Retain every character; reserve room for numbering within the existing
+    # conservative request size. Never split a supplementary Unicode character.
+    if len(body.encode('utf-16-le'))//2 <= 600:return [body]
+    chunks=[];chunk=[];units=0
+    for character in body:
+        width=len(character.encode('utf-16-le'))//2
+        if units+width>568:
+            chunks.append(''.join(chunk));chunk=[];units=0
+        chunk.append(character);units+=width
+    if chunk:chunks.append(''.join(chunk))
+    return [f'[{i}/{len(chunks)}] '+text for i,text in enumerate(chunks,1)]
 
 
 def sender_for(c,profile,metadata):
@@ -360,18 +368,56 @@ def sender_for(c,profile,metadata):
 
 
 def ops(c,key,reason,resolved=False):
+    try:return operational_observation(c,key,reason,resolved)
+    except (OSError,RuntimeError,ValueError):
+        # An operational-store problem must not abort customer delivery.
+        print('Operational incident recording failed; inspect private incident state and local journal.',flush=True)
+
+
+def operational_observation(c,key,reason,resolved=False):
+    # Customer mail()/sms() never consult operational routing or the node lease.
+    now=time.time();path=STATE/'operations.json';state=load(path,{})
+    previous=state.get(key,{})
+    if resolved and ' / ' in key and not previous:return
+    if previous.get('status')=='open' and not previous.get('id') and key!='pressure':
+        migrated=incidents.producer_observe(STATE,'Voicemail '+key,'failed',issue='voicemail',
+                                          severity='critical',confirmed=True,now=now-0.001)
+        with incidents.Store(STATE/'incidents').transaction() as imported:
+            old=imported['incidents'][migrated['id']]
+            if previous.get('sent'):
+                old['notification_history'].append(dict(episode=old['episode'],kind='critical',
+                    result='queued',time=previous['sent'],delivery='unknown'))
+            if imported['events'] and imported['events'][-1]['incident']==old['id']:
+                imported['events'][-1]['kind']='migrated'
+    record=incidents.producer_observe(STATE,'Voicemail '+key,
+        'verified_healthy' if resolved else 'failed',
+        issue='pressure' if key=='pressure' else 'voicemail',
+        severity='warning' if key=='pressure' else 'critical',
+        confirmed=not resolved and key!='pressure',settings=c.get('incident_policy'))
+    status=record['status']
+    state[key]=dict(status=status,observed_at=now,first_observed=record['first_observed'],
+                    id=record['id'],sent=previous.get('sent',0))
+    atomic(path,state)
+    if status not in ('open','resolved') or status=='resolved' and not record['confirmed_at']:return
+    # Pressure is consolidated; temporary pressure never causes individual mail.
+    if key=='pressure':return
+    if incidents.lease_valid(STATE.parent):return
     recipient=c.get('ops_email')
     if not recipient:return
-    path=STATE/'operations.json';state=load(path,{})
-    previous=state.get(key,{})
-    status='resolved' if resolved else 'open'
-    if resolved and previous.get('status')!='open':return
-    if previous.get('status')==status and previous.get('reason')==reason and time.time()-previous.get('sent',0)<3600:return
+    route=incidents.read(ETC/'operational-reporting.json',{})
+    if route.get('mode')=='consolidated':
+        incidents.fallback(STATE,record,lambda r,k: mail(c,recipient,
+            '[Care R10]['+incidents.label(socket.gethostname())+'][FALLBACK] '+k+' '+r['category'],
+            incidents.ACTIONS[r['category']]),settings=c.get('incident_policy'))
+        return
+    if previous.get('status')==status and now-previous.get('sent',0)<3600:return
     subject=f'[Care][{"RESOLVED" if resolved else "ACTION REQUIRED"}][{socket.gethostname()}] Voicemail {key}'
     try:
-        mail(c,recipient,subject,reason+'\nNo credentials or transcript are included. Review voicemail status and provider delivery records.')
-        state[key]=dict(status=status,reason=reason,sent=time.time());atomic(path,state)
+        mail(c,recipient,subject,incidents.ACTIONS['voicemail'])
+        incidents.delivery_receipt(STATE,record,'queued')
+        state[key]['sent']=now;atomic(path,state)
     except Problem:
+        incidents.delivery_receipt(STATE,record,'submission_failed')
         print('Operations email not accepted; inspect local SMTP queue/service.',flush=True)
 
 
@@ -409,11 +455,22 @@ def process(c, key, profile, path, queued=None):
             ('msg_id','Voicemail message ID'),('duration','Duration (seconds)'),('channel','Channel')])
         body = f"{profile['label']} - voicemail for {profile['extension']}@{profile['context']}\nPBX: {socket.gethostname()}\nCaller: {caller}\nRecorded: {recorded}\n{details}\n\nTranscript (automatic; verify important details):\n{transcript}"
         sms_body=f"{profile['label']} VM {profile['extension']}: From: {meta.get('caller_number') or caller}. Called DID: {meta.get('inbound_did') or 'unknown'}. {recorded}\nTranscript: {transcript}"
-        targets=['email:'+r for r in profile['emails']]+['sms:'+r for r in profile['sms']]
+        # Persist the split so later worker runs resume the same numbered parts.
+        parts=job.setdefault('sms_parts',sms_parts(sms_body))
+        targets=['email:'+r for r in profile['emails']]
+        messages={}
+        for recipient in profile['sms']:
+            base='sms:'+recipient
+            # A pre-upgrade receipt must never cause an old SMS to be replayed.
+            if base in job.get('deliveries',{}):
+                targets.append(base);continue
+            for number,text in enumerate(parts,1):
+                target=base if len(parts)==1 else base+':part:'+str(number)
+                targets.append(target);messages[target]=text
         pending=[t for t in targets if t not in job.get('deliveries',{})][:4]
         token=None
         for target in pending:
-            kind,recipient=target.split(':',1)
+            kind,recipient=target.split(':')[:2]
             if kind=='email':
                 if profile.get('attach_audio') and audio is None: audio=queued_audio(ident,job) if queued else audio_bytes(path.with_suffix('.wav'))
                 subject=f"[Voicemail][{profile['label']}][{profile['extension']}@{profile['context']}] {recorded}"
@@ -421,7 +478,8 @@ def process(c, key, profile, path, queued=None):
             else:
                 if token is None: token=bandwidth_token(c)
                 sender=sender_for(c,profile,meta)
-                delivery(jpath,job,target,lambda r=recipient: sms(dict(c,bandwidth_from=sender),r,sms_text(sms_body),token,'care-vm-'+ident[:32]))
+                tag='care-vm-'+ident[:32]+'-'+str(targets.index(target))
+                delivery(jpath,job,target,lambda r=recipient: sms(dict(c,bandwidth_from=sender),r,messages[target],token,tag))
         job['done'] = all(t in job.get('deliveries',{}) for t in targets)
         atomic(jpath,job)
         reviews=[x for x in job['deliveries'].values() if x.get('result') in ['review','rejected']]
@@ -477,9 +535,6 @@ def pressure_reason():
 
 def durable_worker(c):
     reason=pressure_reason()
-    if reason:
-        ops(c,'pressure',reason);return
-    ops(c,'pressure','Pressure cleared',resolved=True)
     listener=load(STATE/'listener-health.json',{})
     if listener.get('status')!='healthy' or time.time()-listener.get('time',0)>60:
         ops(c,'AMI listener','Listener is disconnected/stale; native queue recovery will reconcile after reconnect')
@@ -487,6 +542,9 @@ def durable_worker(c):
     capture=load(STATE/'capture-health.json',{})
     if capture.get('status')=='degraded':ops(c,'recording capture',capture.get('reason','Capture failed'))
     elif capture.get('status')=='healthy':ops(c,'recording capture','Recording capture healthy',resolved=True)
+    if reason:
+        ops(c,'pressure',reason);return
+    ops(c,'pressure','Pressure cleared',resolved=True)
     api=ami_module();jobs=[]
     for path in STATE.glob('*.json'):
         if not re.fullmatch(r'[a-f0-9]{64}\.json',path.name):continue

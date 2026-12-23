@@ -1,0 +1,10 @@
+[Unit]
+Description=Evaluate daily summary and immediate incident notifications
+[Timer]
+OnBootSec=75s
+OnUnitActiveSec=60s
+AccuracySec=1s
+Unit=proxmox-care-report.service
+[Install]
+WantedBy=timers.target
+

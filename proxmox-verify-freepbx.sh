@@ -14,8 +14,10 @@ import shutil
 import subprocess
 import sys
 
-HASHES={'freepbx-care.sh': 'fe545ee28e881b20962710a8b1d452ac420aee5623c54feccdff676aaac698c8', 'freepbx-voicemail.py': 'a7a809d08608929ab421df8793979989d6be96bdb75d0638e48a114c05e5db4d', 'freepbx-voicemail-ami.py': '8acacb15c8eac45869d251325203d1cc190d82e5faaa09d0e7ff3125fea10edf'}
-NODE_HASH='d6b6ada2837da81899725744f2ca8d004840e90c0664c9c18be3f06779b50057'
+HASHES = {'care_incidents.py': 'd843c66ed33f36df51126bb4863258e030f04c1f937b2b995c6e05bdc1e5c368', 'freepbx-care.sh': 'e72a903ab0f5e5e06f95f731f8543e4de084609b121756acff8be6bafe9a4a73', 'freepbx-voicemail.py': '8461548d28b88f0b0fd64645c71fcdd5b638abe8c2ae00b0ce1acf0e209f2ed9', 'freepbx-voicemail-ami.py': '8acacb15c8eac45869d251325203d1cc190d82e5faaa09d0e7ff3125fea10edf'}
+REPORT_HASH = '23f38ece8ae2c80f3a1e039bf57fde1d0ed3301bfbfd24f3e673554ffea90e91'
+HELPER_HASH = 'd843c66ed33f36df51126bb4863258e030f04c1f937b2b995c6e05bdc1e5c368'
+NODE_HASH = '79b5838295506920d25d6391024bd2ecdaabdcc2213eb1c901e87d56473ee9a2'
 AUDIT=r'''
 import hashlib,json,pathlib,re,subprocess,time
 P=pathlib.Path
@@ -27,7 +29,7 @@ def ctl(unit,prop):
 if not P('/etc/freepbx.conf').is_file():
     print(json.dumps({'status':'not-freepbx'}));raise SystemExit()
 issues=[];checks={}
-targets={'freepbx-care.sh':'/root/freepbx-care.sh','freepbx-voicemail.py':'/usr/local/lib/freepbx-care/voicemail.py','freepbx-voicemail-ami.py':'/usr/local/lib/freepbx-care/voicemail_ami.py'}
+targets={'care_incidents.py':'/usr/local/lib/freepbx-care/care_incidents.py','freepbx-care.sh':'/root/freepbx-care.sh','freepbx-voicemail.py':'/usr/local/lib/freepbx-care/voicemail.py','freepbx-voicemail-ami.py':'/usr/local/lib/freepbx-care/voicemail_ami.py'}
 for name,path in targets.items():
     p=P(path);checks[name]=p.is_file() and not p.is_symlink() and hashlib.sha256(p.read_bytes()).hexdigest()==expected[name]
     if not checks[name]:issues.append('missing/outdated '+name)
@@ -115,6 +117,16 @@ def main():
         cfg=json.loads(c.read_text());node_ok=node_ok and bool(cfg.get('sender')) and bool(cfg.get('email'))
     active=run(['systemctl','show','proxmox-care.timer','-p','ActiveState','--value'])
     node_ok=node_ok and active=='active'
+    for path,digest in [(Path('/root/proxmox-care-report.py'),REPORT_HASH),(Path('/usr/local/lib/freepbx-care/care_incidents.py'),HELPER_HASH)]:
+        node_ok=node_ok and path.is_file() and not path.is_symlink() and hashlib.sha256(path.read_bytes()).hexdigest()==digest
+    for unit in ['proxmox-care-collect.timer','proxmox-care-report.timer']:
+        node_ok=node_ok and run(['systemctl','show',unit,'-p','ActiveState','--value'])=='active'
+    reporting=Path('/var/lib/proxmox-care/reporting/incidents.json')
+    if not reporting.is_file():node_ok=False
+    else:
+        import time
+        saved=json.loads(reporting.read_text())
+        node_ok=node_ok and saved.get('schema')==10 and time.time()-saved.get('last_collection',0)<180 and time.time()-saved.get('reporter_healthy_at',0)<180
     print('Node scheduler migration verified: '+str(node_ok))
     print('Migration summary: '+json.dumps(summary))
     return bool(not node_ok or summary['incomplete'] or summary['deferred'])

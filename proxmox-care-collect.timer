@@ -1,0 +1,10 @@
+[Unit]
+Description=Collect local container incidents every minute
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=60s
+AccuracySec=1s
+Unit=proxmox-care-collect.service
+[Install]
+WantedBy=timers.target
+

@@ -14,10 +14,10 @@ import shutil
 import subprocess
 import sys
 
-HASHES = {'care_incidents.py': 'd843c66ed33f36df51126bb4863258e030f04c1f937b2b995c6e05bdc1e5c368', 'freepbx-care.sh': 'e72a903ab0f5e5e06f95f731f8543e4de084609b121756acff8be6bafe9a4a73', 'freepbx-voicemail.py': '8461548d28b88f0b0fd64645c71fcdd5b638abe8c2ae00b0ce1acf0e209f2ed9', 'freepbx-voicemail-ami.py': '8acacb15c8eac45869d251325203d1cc190d82e5faaa09d0e7ff3125fea10edf'}
-REPORT_HASH = '23f38ece8ae2c80f3a1e039bf57fde1d0ed3301bfbfd24f3e673554ffea90e91'
+HASHES = {'care_incidents.py': 'd843c66ed33f36df51126bb4863258e030f04c1f937b2b995c6e05bdc1e5c368', 'freepbx-care.sh': '7ebc8689065101a367f0801e9179ddd3cc9e5a0c809bbcc2fb103416a2840c06', 'freepbx-voicemail.py': '8461548d28b88f0b0fd64645c71fcdd5b638abe8c2ae00b0ce1acf0e209f2ed9', 'freepbx-voicemail-ami.py': '8acacb15c8eac45869d251325203d1cc190d82e5faaa09d0e7ff3125fea10edf'}
+REPORT_HASH = '3f6a9cf055729ee53e00eaf569a365b515c9cbab9fb783b94fb78a8d9a1c025c'
 HELPER_HASH = 'd843c66ed33f36df51126bb4863258e030f04c1f937b2b995c6e05bdc1e5c368'
-NODE_HASH = '79b5838295506920d25d6391024bd2ecdaabdcc2213eb1c901e87d56473ee9a2'
+NODE_HASH = '5053979104f96aaeb5d8b28be1397f6bb6ceb3f810363c53671c57606eaa18ee'
 AUDIT=r'''
 import hashlib,json,pathlib,re,subprocess,time
 P=pathlib.Path

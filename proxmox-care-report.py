@@ -79,10 +79,17 @@ import care_incidents as inc
 base=pathlib.Path('/var/lib/freepbx-care');etc=pathlib.Path('/etc/freepbx-care')
 if not pathlib.Path('/root/freepbx-care.sh').is_file() or not (etc/'config.json').is_file():
     print(json.dumps({'status':'missing_installation'}));raise SystemExit()
-saved=inc.read(base/'state.json',{}).get('last_check_result',{})
+state=inc.read(base/'state.json',{})
+saved=state.get('last_check_result',{})
 enabled=inc.read(etc/'monitoring.json',{}).get('enabled',True)
 result=dict(status='complete',enabled=enabled,hostname=inc.label(__import__('socket').gethostname()),
-            check={k:saved.get(k) for k in ('status','observed_at','checked_at','last_successful_health_verification')},
+            check={k:saved.get(k) for k in ('status','reason','observed_at','checked_at','last_successful_health_verification',
+                'counts_since','attempts','consecutive_deferred','deferred_since',
+                'status_totals','status_counts_since','consecutive_status','status_since')},
+            recovery={label:dict({k:state.get('recovery_counts',{}).get(label,{}).get(k) for k in
+                ('since','attempts','failed','verified','consecutive_failed','last_attempt_at','last_result_at','last_outcome')},
+                blocked=bool(state.get(prefix+'recovery_blocked') or state.get(prefix+'recovery_inflight')))
+                for label,prefix in [('Asterisk',''),('MariaDB','database_')]},
             sources=[inc.export(base),inc.export(base/'voicemail')])
 print(json.dumps(result))
 '''
@@ -186,6 +193,13 @@ def ingest(data, source, ctid, hostname, now):
 def coverage(data, ctid, state, now, settings):
     previous=data['coverage'].get(str(ctid),{})
     data['coverage'][str(ctid)]=dict(previous,status=state,attempted_at=now)
+    item=data['coverage'][str(ctid)]
+    counted=state in ('monitored','deferred','unknown','stale','maintenance')
+    totals=dict(previous.get('status_totals') or {})
+    if counted:totals[state]=totals.get(state,0)+1
+    item.update(status_totals=totals,status_counts_since=previous.get('status_counts_since') or now,
+        consecutive_status=(previous.get('consecutive_status') or 0)+1 if counted and previous.get('status')==state else 1 if counted else None,
+        status_since=(previous.get('status_since') or now) if previous.get('status')==state else now)
     for r in data['incidents'].values():
         if r.get('ctid')==str(ctid):r['coverage']=r.get('scope_coverage','monitored') if state=='monitored' else state
     inc.observe(data,'CT '+str(ctid)+' coverage',
@@ -246,9 +260,10 @@ def collect(store, root, c, now=None):
                         outcome='monitored' if payload.get('enabled',True) else 'excluded'
                         check=payload.get('check',{})
                         if outcome=='monitored' and now-(check.get('checked_at') or 0)>c['max_health_age']:outcome='stale'
-                        if check.get('status') in ('deferred','disabled'):outcome='deferred'
+                        if check.get('status')=='disabled':outcome='excluded'
+                        elif check.get('status')=='deferred':outcome='deferred'
             except (OSError,RuntimeError,ValueError,KeyError,TypeError,AttributeError,subprocess.SubprocessError):outcome='unknown'
-        if ctid in scheduling.get('quarantine',{}):outcome='quarantined'
+        # Legacy scheduler quarantines no longer affect eligibility or coverage.
         with store.transaction() as data:
             # Validate all sources before importing any or acknowledging.
             if payload and payload.get('status')=='complete':
@@ -263,6 +278,10 @@ def collect(store, root, c, now=None):
                 except (ValueError,KeyError,TypeError,AttributeError):outcome='unknown';sequences={}
             coverage(data,ctid,outcome,now,c['incident_policy'])
             data['coverage'][ctid]['hostname']=inc.label((payload or {}).get('hostname','unknown'))
+            if payload and payload.get('status')=='complete':
+                data['coverage'][ctid]['check']=copy.deepcopy(payload.get('check',{}))
+                data['coverage'][ctid]['recovery']=copy.deepcopy(payload.get('recovery',{}))
+                data['coverage'][ctid]['details_collected_at']=now
             data['collection_cursor']=int(ctid)
             data['last_collection']=now
             data['collection_cycles']=data.get('collection_cycles',0)+1
@@ -348,7 +367,48 @@ def render(data,c,now,kind='preview'):
                     dt.datetime.fromtimestamp(e['time'],ZoneInfo(c['timezone'])).isoformat()+' duration '+
                     (str(max(0,int((e['time'] if e['kind']=='resolved' else now)-e['first_observed'])))+'s'
                      if e.get('first_observed') is not None else 'unknown')+' '+inc.ACTIONS[e['category']])+'</li>' for e in events]
-    covers=['<li>'+esc(k+' '+v.get('hostname','unknown')+' '+v['status'])+'</li>' for k,v in data.get('coverage',{}).items()]
+    covers=[]
+    for k,v in data.get('coverage',{}).items():
+        check=v.get('check') or {}
+        if v['status'] in ('stopped','excluded','missing_installation','no_longer_local','removed') or check.get('status')=='disabled':
+            covers.append('<li>'+esc(k+' '+v.get('hostname','unknown')+' '+v['status']+
+                '; last healthy: '+verified(check.get('last_successful_health_verification')))+ '</li>')
+            continue
+        detail=(k+' '+v.get('hostname','unknown')+' '+v['status']+
+            '; check attempts: '+str(check.get('attempts') if check.get('attempts') is not None else 'unavailable')+
+            ' since '+verified(check.get('counts_since'))+
+            '; consecutive deferred: '+str(check.get('consecutive_deferred') if check.get('consecutive_deferred') is not None else 'unavailable')+
+            '; deferred since '+verified(check.get('deferred_since'))+
+            '; latest check: '+str(check.get('status','unknown'))+' '+str(check.get('reason') or '')+
+            '; last attempt: '+verified(check.get('observed_at'))+
+            '; last healthy: '+verified(check.get('last_successful_health_verification'))+
+            '; details collected: '+verified(v.get('details_collected_at')))
+        lines=['<li>'+esc(detail)+'<ul>']
+        def counts(title,record,statuses):
+            totals=record.get('status_totals')
+            if totals is None:return '<li>'+esc(title+': counts unavailable')+'</li>'
+            text=title+' totals: '+', '.join(s+': '+str(totals.get(s,0)) for s in statuses)
+            if record.get('status') in statuses:
+                text+='; current '+str(record['status'])+' streak: '+str(record.get('consecutive_status','unavailable'))
+                text+=' since '+verified(record.get('status_since'))
+            text+='; totals since '+verified(record.get('status_counts_since'))
+            return '<li>'+esc(text)+'</li>'
+        if check.get('status')!='disabled':
+            lines.append(counts('Check',check,('healthy','unhealthy','deferred')))
+        lines.append(counts('Coverage observations',v,('monitored','deferred','unknown','stale','maintenance')))
+        for label in ('Asterisk','MariaDB'):
+            stats=(v.get('recovery') or {}).get(label,{})
+            details=label+' recovery: '
+            if stats.get('since') is None:details+='counts unavailable (requires updated CT and a recorded attempt)'
+            else:
+                details+=('; '.join(name+': '+str(stats.get(key,'unknown')) for name,key in
+                    [('attempts','attempts'),('failed','failed'),('verified','verified'),('consecutive failed attempts','consecutive_failed')])+
+                    '; counting since '+verified(stats.get('since'))+
+                    '; last outcome: '+str(stats.get('last_outcome','unknown'))+
+                    '; last attempt: '+verified(stats.get('last_attempt_at')))
+            details+='; recovery locked: '+str(stats.get('blocked','unknown'))
+            lines.append('<li>'+esc(details)+'</li>')
+        covers.append(''.join(lines)+'</ul></li>')
     resource=data.get('resources',{'status':'unknown'})
     safe_resources={k:resource[k] for k in ('status','observed_at','memory_available_percent','load_per_cpu','disk_free_percent','pressure') if k in resource}
     fresh='stale' if now-resource.get('observed_at',0)>180 else resource.get('status','unknown')

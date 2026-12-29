@@ -1013,6 +1013,7 @@ def database_tick(c, st, h, statepath):
         log('MariaDB state changed during diagnostics; no start requested')
         return True  # Re-evaluate full health, including a possible independent recovery.
     st.update(last_database_start=now, database_starts=attempts + [now], database_failures=0, database_recovery_inflight=True)
+    recovery_count(st,'MariaDB')
     save(statepath, st)
     rc, out, err = run(['systemctl', 'start', 'mariadb.service'], 120, kill_group=False)
     if rc:
@@ -1026,6 +1027,7 @@ def database_tick(c, st, h, statepath):
     if rc or not after['healthy']:
         st['database_block_reason'] = 'Database start failed or verification did not pass'
     st['last_database_start_result'] = dict(exit=rc, database=after, time=time.time(), evidence=str(evidence))
+    recovery_count(st,'MariaDB',rc == 0 and after['healthy'])
     save(statepath, st)
     recovery_notices(c, st)
     save(statepath, st)
@@ -1509,13 +1511,41 @@ def set_monitoring(enabled):
     print('Monitoring enabled for node dispatch.' if enabled else 'Monitoring disabled; node dispatch will skip this PBX.')
 
 
+def recovery_stats(st,label):
+    return st.setdefault('recovery_counts',{}).setdefault(label,dict(
+        since=time.time(),attempts=0,failed=0,verified=0,consecutive_failed=0))
+
+
+def recovery_count(st,label,verified=None):
+    """Reporting counters only; never alter recovery policy or attempt limits."""
+    stats=recovery_stats(st,label)
+    if verified is None:
+        stats['attempts']+=1
+        stats.update(last_attempt_at=time.time(),last_outcome='pending/unverified')
+    else:
+        stats['verified' if verified else 'failed']+=1
+        stats['consecutive_failed']=0 if verified else stats['consecutive_failed']+1
+        stats.update(last_result_at=time.time(),last_outcome='verified' if verified else 'failed')
+
+
 def record_check(st,status,reason='',health_result=None):
     now=time.time()
+    for label in ('Asterisk','MariaDB'):recovery_stats(st,label)
     previous=st.get('last_check_result',{})
     successful=previous.get('last_successful_health_verification')
     if successful is None and previous.get('status')=='healthy':successful=previous.get('checked_at')
     result=dict(status=status,reason=reason,observed_at=now,last_attempt_at=now,
                 checked_at=previous.get('checked_at') or 0,last_successful_health_verification=successful)
+    result.update(counts_since=previous.get('counts_since') or now,
+                  attempts=previous.get('attempts',0)+1,
+                  consecutive_deferred=(previous.get('consecutive_deferred',0)+1 if status=='deferred' else 0),
+                  deferred_since=(previous.get('deferred_since') or now) if status=='deferred' else None)
+    totals=dict(previous.get('status_totals') or {})
+    if status in ('healthy','unhealthy','deferred'):totals[status]=totals.get(status,0)+1
+    result.update(status_totals=totals,status_counts_since=previous.get('status_counts_since') or now,
+                  consecutive_status=(previous.get('consecutive_status',0)+1 if previous.get('status')==status else 1)
+                      if status in ('healthy','unhealthy','deferred') else None,
+                  status_since=(previous.get('status_since') or now) if previous.get('status')==status else now)
     if health_result is not None:
         result.update(checked_at=now,health=health_result)
         if status=='healthy':result['last_successful_health_verification']=now
@@ -1661,6 +1691,7 @@ def tick(c):
                     record_check(st,'deferred','Protect-calls policy: new/unknown calls',current)
                     return
                 st.update(last_restart=now, restarts=history + [now], failures=0, recovery_inflight=True)
+                recovery_count(st,'Asterisk')
                 save(statepath, st)
                 log(f'Recovery via {" ".join(command)}; evidence: {evidence}')
                 rc, out, err = run(command, 600, kill_group=False)
@@ -1676,6 +1707,7 @@ def tick(c):
                 failed_evidence = str(snapshot(after)) if rc or not after['healthy'] else None
                 st['last_restart_result'] = dict(exit=rc, command=command, health=after, time=time.time(),
                                                 failure_evidence=failed_evidence)
+                recovery_count(st,'Asterisk',rc == 0 and after['healthy'])
                 recovery_notices(c, st)
                 log(f'Restart completed: exit={rc}; health={after}')
             elif not h['restartable']:

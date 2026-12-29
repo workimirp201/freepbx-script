@@ -239,7 +239,9 @@ def once(c,state):
     reason=pressure(c)
     if reason:incident(c,state,'Host pressure',reason);return
     incident(c,state,'Host pressure')
-    targets=sorted([x for x,s in listing.items() if s=='running' and x not in state.get('excluded',[]) and x not in state.get('quarantine',{})],key=int)
+    # Legacy quarantine entries are historical only; failures never remove a CT
+    # from rotation. prior_finished still prevents overlapping uncertain work.
+    targets=sorted([x for x,s in listing.items() if s=='running' and x not in state.get('excluded',[])],key=int)
     if not targets:return
     ctid=next((x for x in targets if int(x)>int(state.get('cursor') or 0)),targets[0])
     state['cursor']=ctid
@@ -274,8 +276,8 @@ def once(c,state):
         else:incident(c,state,'CT '+ctid+' health',observation='deferred' if report.get('status')=='deferred' else 'unknown')
         print('CT '+ctid+': '+report.get('status','unknown/stale')+'; see structured result',flush=True)
     except (OSError,RuntimeError,ValueError):
-        state.setdefault('quarantine',{})[ctid]={'time':time.time(),'reason':'Dispatch/check failed or completion unknown'}
-        incident(c,state,'CT '+ctid+' execution','Check failed or timed out; review quarantine/pending state')
+        state.setdefault('dispatch_failures',{})[ctid]={'time':time.time(),'reason':'Dispatch/check failed or completion unknown'}
+        incident(c,state,'CT '+ctid+' execution','Check failed or timed out; review pending work; retry after completion is established')
 
 def install(c):
     backup=ROOT/('install-backup-'+str(time.time_ns()));backup.mkdir(mode=0o700)
